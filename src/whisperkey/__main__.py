@@ -4,8 +4,9 @@
   python -m whisperkey --devices    list microphones
   python -m whisperkey --selftest X transcribe a file (no GUI, no microphone)
   python -m whisperkey --warmup     download/load the model and exit
-  python -m whisperkey --transcribe [--language xx] A.wav B.wav ...
+  python -m whisperkey --transcribe [--language xx] [--raw] A.wav B.wav ...
                                     one JSON line per file, one model load
+                                    (--raw: engine text without cleanup)
 """
 
 from __future__ import annotations
@@ -76,17 +77,21 @@ def _load_mono(path: str, samplerate: int):
     return audio
 
 
-def _transcribe(paths: list[str], language: str | None, cfg: Config) -> int:
+def _transcribe(paths: list[str], language: str | None, cfg: Config, raw: bool = False) -> int:
     """Transcribe files with one model load; one JSON line per file on stdout.
 
     For other programs (for example a meeting recorder) that want text only:
     {"file": ..., "text": ..., "language": ...} or {"file": ..., "error": ...}.
     Status messages go to stderr, so stdout holds nothing but those lines.
+    The text is cleaned like dictation (hallucinated outros dropped, then the
+    replacements applied), so a file gives the same text either way; raw=True
+    keeps the engine text for callers that clean it themselves.
     """
     import contextlib
     import json
 
     from .engine import Engine
+    from .reading import apply_replacements, drop_hallucinations
 
     out = sys.stdout
     failed = 0
@@ -96,7 +101,11 @@ def _transcribe(paths: list[str], language: str | None, cfg: Config) -> int:
             for path in paths:
                 try:
                     result = engine.transcribe(_load_mono(path, cfg.samplerate), language)
-                    line = {"file": path, "text": result.text, "language": result.language}
+                    text = result.text
+                    if not raw:
+                        # Same order as dictation in app.py.
+                        text = apply_replacements(drop_hallucinations(text), cfg.replacements)
+                    line = {"file": path, "text": text, "language": result.language}
                 except Exception as exc:  # one bad file must not stop the batch
                     failed += 1
                     line = {"file": path, "error": str(exc)}
@@ -133,18 +142,20 @@ def main(argv: list[str] | None = None) -> int:
         return _selftest(argv[i + 1], cfg)
     if "--transcribe" in argv:
         rest = [a for a in argv if a != "--transcribe"]
+        raw = "--raw" in rest
+        rest = [a for a in rest if a != "--raw"]
         language = None
         if "--language" in rest:
             i = rest.index("--language")
             if i + 1 >= len(rest):
-                print("usage: --transcribe [--language xx] <audio-file>...")
+                print("usage: --transcribe [--language xx] [--raw] <audio-file>...")
                 return 2
             language = rest[i + 1]
             del rest[i:i + 2]
         if not rest:
-            print("usage: --transcribe [--language xx] <audio-file>...")
+            print("usage: --transcribe [--language xx] [--raw] <audio-file>...")
             return 2
-        return _transcribe(rest, language, cfg)
+        return _transcribe(rest, language, cfg, raw)
 
     from .app import App
     from .hotkeys import conflicts
